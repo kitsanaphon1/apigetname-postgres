@@ -1,0 +1,25 @@
+version: "3.9"
+
+services:
+  insurance-api:
+    image: sooyaa02/insurance-api:1.0.0
+    container_name: insurance-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"     # เปลี่ยนได้ตามต้องการ
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    # ถ้ามี Firewall ระหว่างเครื่อง ให้แน่ใจว่าเครื่องนี้เข้าถึง DB host/port ได้
+    # networks:
+    #   - default
+    # extra_hosts:
+    #   - "db-host:192.168.2.76"  # ถ้าต้องการ map ชื่อโฮสต์
+
+# networks:
+#   default:
+#     driver: bridge
