@@ -4,7 +4,7 @@ from datetime import date
 from decimal import Decimal
 from enum import Enum
 
-from fastapi import FastAPI, Query, HTTPException, Security, Depends, Path
+from fastapi import FastAPI, Query, HTTPException, Security, Depends, Path, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, constr, Field
@@ -212,7 +212,7 @@ tags_metadata = [
 ]
 app = FastAPI(
     title="Insurance Customer Search API",
-    version="1.2.1",
+    version="1.2.2",
     description=(
         "API ค้นหาลูกค้าด้วยชื่อ (case-insensitive) และดึง Address + Phones มาพร้อมกัน\n"
         "- Swagger: /docs\n- ReDoc: /redoc\n- OpenAPI: /openapi.json"
@@ -318,7 +318,11 @@ async def search_customers(
                 latitude=dec_to_float(c.address.latitude),
                 longitude=dec_to_float(c.address.longitude),
             )
-        phones = [PhoneOut(id=p.id, phone_number=p.phone_number, phone_type=p.phone_type, is_primary=bool(p.is_primary)) for p in c.phones]
+        phones = [
+            PhoneOut(
+                id=p.id, phone_number=p.phone_number, phone_type=p.phone_type, is_primary=bool(p.is_primary)
+            ) for p in c.phones
+        ]
         out.append(CustomerOut(
             id=c.id, first_name=c.first_name, last_name=c.last_name, full_name=c.full_name,
             national_id=c.national_id, email=c.email, policy_number=c.policy_number,
@@ -334,11 +338,13 @@ async def search_customers(
 @app.post(
     "/customers",
     response_model=CustomerOut,
+    status_code=status.HTTP_201_CREATED,
     tags=["Customers"],
     summary="สร้างลูกค้าใหม่ (รองรับ address + phones)"
 )
 async def create_customer(
     payload: CustomerCreate,
+    response: Response,
     session: AsyncSession = Depends(get_session),
     _apikey: str = Depends(require_api_key),
 ):
@@ -401,8 +407,15 @@ async def create_customer(
 
     except IntegrityError as e:
         await session.rollback()
-        # อาจแตกที่ unique(policy_number) หรือ unique(customer_id, phone_number) หรือ check constraint
-        raise HTTPException(status_code=409, detail=f"Integrity error: {str(e.orig)}")
+        # จับกรณี policy_number ซ้ำให้อ่านง่าย
+        msg = str(e.orig)
+        if "policy_number" in msg or "uq_customer_policy_number" in msg:
+            raise HTTPException(
+                status_code=409,
+                detail=f"policy_number '{payload.policy_number}' already exists"
+            )
+        # อื่น ๆ ยิงกลับแบบรวม
+        raise HTTPException(status_code=409, detail=f"Integrity error: {msg}")
 
     # reload with relationships
     await session.refresh(cust)
@@ -413,6 +426,8 @@ async def create_customer(
             .where(Customer.id == cust.id)
         )).scalars().first()
     )
+    # มาตรฐาน POST สร้าง resource → ใส่ Location header
+    response.headers["Location"] = f"/customers/{cust.id}"
     return _to_customer_out(cust)
 
 @app.put(
@@ -446,12 +461,24 @@ async def update_customer(
             cust.policy_type = normalize_policy_type(payload.policy_type)
 
         for fld in [
-            "national_id","email","policy_number","insurer_name",
+            "national_id","email","insurer_name",
             "product_name","coverage_summary","status","currency"
         ]:
             val = getattr(payload, fld)
             if val is not None:
                 setattr(cust, fld, val)
+
+        # กัน policy_number ไปชนของผู้อื่น
+        if payload.policy_number is not None and payload.policy_number != cust.policy_number:
+            exists = await session.scalar(
+                select(Customer.id).where(Customer.policy_number == payload.policy_number)
+            )
+            if exists:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"policy_number '{payload.policy_number}' already exists"
+                )
+            cust.policy_number = payload.policy_number
 
         if payload.start_date is not None:
             cust.start_date = payload.start_date
@@ -460,29 +487,17 @@ async def update_customer(
         if payload.premium_amount is not None:
             cust.premium_amount = Decimal(str(payload.premium_amount))
 
-        # Address upsert/replace if provided
+        # Address upsert/replace if provided (โค้ดกระชับ)
         if payload.address is not None:
-            if cust.address_id:
-                addr = await session.get(Address, cust.address_id)
-                if addr is None:
-                    addr = Address()
-                    session.add(addr)
-                    await session.flush()
-                    cust.address_id = addr.id
-            else:
+            addr = await session.get(Address, cust.address_id) if cust.address_id else None
+            if addr is None:
                 addr = Address()
                 session.add(addr)
                 await session.flush()
                 cust.address_id = addr.id
-            # set fields
-            addr.line1 = payload.address.line1
-            addr.line2 = payload.address.line2
-            addr.subdistrict = payload.address.subdistrict
-            addr.district = payload.address.district
-            addr.province = payload.address.province
-            addr.postal_code = payload.address.postal_code
-            addr.country_code = payload.address.country_code
-            addr.latitude = Decimal(str(payload.address.latitude)) if payload.address.latitude is not None else None
+            for f in ("line1","line2","subdistrict","district","province","postal_code","country_code"):
+                setattr(addr, f, getattr(payload.address, f))
+            addr.latitude  = Decimal(str(payload.address.latitude)) if payload.address.latitude is not None else None
             addr.longitude = Decimal(str(payload.address.longitude)) if payload.address.longitude is not None else None
 
         # Phones: replace whole set if provided
@@ -501,7 +516,10 @@ async def update_customer(
 
     except IntegrityError as e:
         await session.rollback()
-        raise HTTPException(status_code=409, detail=f"Integrity error: {str(e.orig)}")
+        msg = str(e.orig)
+        if "policy_number" in msg or "uq_customer_policy_number" in msg:
+            raise HTTPException(status_code=409, detail="policy_number already exists")
+        raise HTTPException(status_code=409, detail=f"Integrity error: {msg}")
 
     # reload
     cust = (
@@ -590,3 +608,116 @@ def _to_customer_out(c: Customer) -> CustomerOut:
         address=addr,
         phones=phones,
     )
+@app.patch(
+    "/customers/{customer_id}",
+    response_model=CustomerOut,
+    tags=["Customers"],
+    summary="อัปเดตข้อมูลลูกค้าแบบบางส่วน (Partial Update)"
+)
+async def patch_customer(
+    customer_id: int = Path(..., ge=1),
+    payload: CustomerUpdate = ...,
+    session: AsyncSession = Depends(get_session),
+    _apikey: str = Depends(require_api_key),
+):
+    cust = await _get_customer_or_404(session, customer_id)
+
+    # ใช้ dict ของฟิลด์ที่ถูกส่งมาเท่านั้น
+    updates = payload.model_dump(exclude_unset=True)
+
+    # ตรวจวัน: ใช้ค่าที่ส่งมา + ของเดิม เพื่อคง invariant
+    new_start = updates.get("start_date", cust.start_date)
+    new_end = updates.get("end_date", cust.end_date)
+    _validate_dates(new_start, new_end)
+
+    try:
+        # ---- ฟิลด์ธรรมดา ----
+        # policy_type: normalize
+        if "policy_type" in updates and updates["policy_type"] is not None:
+            cust.policy_type = normalize_policy_type(updates["policy_type"])
+
+        # policy_number: กันชนกับของคนอื่น
+        if "policy_number" in updates and updates["policy_number"] is not None:
+            new_pn = updates["policy_number"]
+            if new_pn != cust.policy_number:
+                exists = await session.scalar(
+                    select(Customer.id).where(Customer.policy_number == new_pn)
+                )
+                if exists:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"policy_number '{new_pn}' already exists"
+                    )
+                cust.policy_number = new_pn
+
+        # แปลง premium_amount เป็น Decimal ถ้าส่งมา
+        if "premium_amount" in updates and updates["premium_amount"] is not None:
+            cust.premium_amount = Decimal(str(updates["premium_amount"]))
+
+        # อัปเดตวันที่ถ้าส่งมา
+        if "start_date" in updates and updates["start_date"] is not None:
+            cust.start_date = updates["start_date"]
+        if "end_date" in updates and updates["end_date"] is not None:
+            cust.end_date = updates["end_date"]
+
+        # ฟิลด์ข้อความอื่น ๆ
+        for fld in ["first_name","last_name","national_id","email","insurer_name",
+                    "product_name","coverage_summary","status","currency"]:
+            if fld in updates and updates[fld] is not None:
+                val = updates[fld].strip() if isinstance(updates[fld], str) else updates[fld]
+                setattr(cust, fld, val)
+
+        # ---- Address (dict) ----
+        if "address" in updates and updates["address"] is not None:
+            addr_data: dict = updates["address"]  # dict ที่อาจมีเฉพาะบางคีย์
+            addr = await session.get(Address, cust.address_id) if cust.address_id else None
+            if addr is None:
+                addr = Address()
+                session.add(addr)
+                await session.flush()
+                cust.address_id = addr.id
+
+            # เซ็ตเฉพาะคีย์ที่ถูกส่งมา
+            for f in ("line1","line2","subdistrict","district","province","postal_code","country_code"):
+                if f in addr_data and addr_data[f] is not None:
+                    setattr(addr, f, addr_data[f])
+            if "latitude" in addr_data and addr_data["latitude"] is not None:
+                addr.latitude = Decimal(str(addr_data["latitude"]))
+            if "longitude" in addr_data and addr_data["longitude"] is not None:
+                addr.longitude = Decimal(str(addr_data["longitude"]))
+
+        # ---- Phones (list[dict]) ----
+        if "phones" in updates and updates["phones"] is not None:
+            phones_data: list = updates["phones"]
+            # แปลง dict -> Pydantic เพื่อใช้ validation เดิม
+            phones_models = [PhoneIn(**ph) for ph in phones_data]
+            _validate_phones_payload(phones_models)
+
+            # replace ทั้งชุด
+            await session.execute(sqla_delete(Phone).where(Phone.customer_id == cust.id))
+            for ph in phones_models:
+                session.add(Phone(
+                    customer_id=cust.id,
+                    phone_number=ph.phone_number.strip(),
+                    phone_type=norm_phone_type(ph.phone_type),
+                    is_primary=bool(ph.is_primary),
+                ))
+
+        await session.commit()
+
+    except IntegrityError as e:
+        await session.rollback()
+        msg = str(e.orig)
+        if "policy_number" in msg or "uq_customer_policy_number" in msg:
+            raise HTTPException(status_code=409, detail="policy_number already exists")
+        raise HTTPException(status_code=409, detail=f"Integrity error: {msg}")
+
+    # reload ก่อนคืน
+    cust = (
+        (await session.execute(
+            select(Customer)
+            .options(selectinload(Customer.phones), selectinload(Customer.address))
+            .where(Customer.id == cust.id)
+        )).scalars().first()
+    )
+    return _to_customer_out(cust)
