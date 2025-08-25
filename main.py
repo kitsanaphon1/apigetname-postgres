@@ -1,20 +1,36 @@
 import os
+import time
+import logging
 from typing import List, Optional
 from datetime import date
 from decimal import Decimal
 from enum import Enum
 
-from fastapi import FastAPI, Query, HTTPException, Security, Depends, Path, Response, status
+from fastapi import (
+    FastAPI, Request, Response, Query, HTTPException,
+    Security, Depends, Path, status
+)
+from fastapi.routing import APIRoute
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, constr, Field
 from sqlalchemy import (
-    String, Text, Date, Numeric, Boolean, ForeignKey, select, BigInteger, text,
-    delete as sqla_delete, Computed
+    String, Text, Date, Numeric, Boolean, ForeignKey, select,
+    BigInteger, text, delete as sqla_delete, Computed
 )
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-from sqlalchemy.orm import declarative_base, relationship, Mapped, mapped_column, sessionmaker, selectinload
+from sqlalchemy.orm import (
+    declarative_base, relationship, Mapped, mapped_column,
+    sessionmaker, selectinload
+)
 from sqlalchemy.exc import IntegrityError
+
+# ---------- Logging ----------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s"
+)
+logger = logging.getLogger("request_logger")
 
 # ---------- Database ----------
 DATABASE_URL = os.getenv(
@@ -45,7 +61,6 @@ class Customer(Base):
     first_name: Mapped[str] = mapped_column(String(100))
     last_name: Mapped[str] = mapped_column(String(100))
 
-    # Computed by DB (persisted)
     full_name: Mapped[str] = mapped_column(
         Text, Computed("(first_name || ' ' || last_name)", persisted=True), nullable=False
     )
@@ -56,7 +71,7 @@ class Customer(Base):
         ForeignKey("address.id", onupdate="CASCADE", ondelete="SET NULL")
     )
     policy_number: Mapped[str] = mapped_column(String(64), unique=True)
-    policy_type: Mapped[str] = mapped_column(String(30))  # expects code: LIFE/HEALTH/PA/AUTO
+    policy_type: Mapped[str] = mapped_column(String(30))
     insurer_name: Mapped[str] = mapped_column(String(120))
     product_name: Mapped[Optional[str]] = mapped_column(String(120))
     coverage_summary: Mapped[Optional[str]] = mapped_column(Text)
@@ -128,6 +143,11 @@ class CustomerOut(BaseModel):
     address: Optional[AddressOut] = None
     phones: List[PhoneOut] = Field(default_factory=list)
 
+class DeleteResultOut(BaseModel):
+    deleted: bool
+    id: int
+    message: str = "Customer deleted"
+
 # ---------- Input Schemas ----------
 class AddressIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -154,7 +174,7 @@ class CustomerCreate(BaseModel):
     national_id: Optional[str] = None
     email: Optional[str] = None
     policy_number: str
-    policy_type: str  # accept TH text or code
+    policy_type: str
     insurer_name: str
     product_name: Optional[str] = None
     coverage_summary: Optional[str] = None
@@ -173,7 +193,7 @@ class CustomerUpdate(BaseModel):
     national_id: Optional[str] = None
     email: Optional[str] = None
     policy_number: Optional[str] = None
-    policy_type: Optional[str] = None  # accept TH text or code
+    policy_type: Optional[str] = None
     insurer_name: Optional[str] = None
     product_name: Optional[str] = None
     coverage_summary: Optional[str] = None
@@ -212,25 +232,24 @@ tags_metadata = [
 ]
 app = FastAPI(
     title="Insurance Customer Search API",
-    version="1.2.2",
+    version="1.2.3",
     description=(
         "API ค้นหาลูกค้าด้วยชื่อ (case-insensitive) และดึง Address + Phones มาพร้อมกัน\n"
         "- Swagger: /docs\n- ReDoc: /redoc\n- OpenAPI: /openapi.json"
     ),
-    openapi_tags=tags_metadata,
     openapi_url="/openapi.json",
     docs_url="/docs",
     redoc_url="/redoc",
 )
 
-# CORS
+# --- Global CORS ---
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True,
     allow_methods=["*"], allow_headers=["*"],
 )
 
-# ---------- API Key Security ----------
+# --- API Key Security ---
 API_KEY = os.getenv("API_KEY", "dev-key")
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -239,12 +258,12 @@ async def require_api_key(x_api_key: str = Security(api_key_header)):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
     return x_api_key
 
-# ---------- Dependency ----------
+# --- DB Dependency ---
 async def get_session():
     async with AsyncSessionLocal() as session:
         yield session
 
-# ---------- Helpers ----------
+# --- Helpers ---
 ALLOWED_PHONE_TYPES = {"MOBILE", "HOME", "WORK", "OTHER"}
 
 def dec_to_float(x: Optional[Decimal]) -> Optional[float]:
@@ -272,6 +291,28 @@ def _validate_phones_payload(phones: List[PhoneIn]):
 def _validate_dates(start_date: date, end_date: date):
     if start_date and end_date and start_date > end_date:
         raise HTTPException(status_code=422, detail="start_date must be <= end_date")
+
+# --- LoggingRoute (log method, path, body, status, time) ---
+class LoggingRoute(APIRoute):
+    def get_route_handler(self):
+        original = super().get_route_handler()
+        async def custom_handler(request: Request) -> Response:
+            try:
+                body_bytes = await request.body()
+                body_text = body_bytes.decode("utf-8") if body_bytes else ""
+            except Exception as e:
+                body_text = f"<read body error: {e}>"
+
+            logger.info(f"[REQUEST] {request.method} {request.url.path} body={body_text}")
+            start = time.time()
+            response: Response = await original(request)
+            dur_ms = (time.time() - start) * 1000.0
+            logger.info(f"[RESPONSE] {request.method} {request.url.path} status={response.status_code} time_ms={dur_ms:.2f}")
+            return response
+        return custom_handler
+
+# ใช้กับทุกเส้นทางของแอปนี้ (ถ้าอยากจำกัดเฉพาะบางกลุ่ม ใช้ APIRouter แยกได้)
+app.router.route_class = LoggingRoute
 
 # ---------- Health ----------
 @app.get("/health", tags=["Health"])
@@ -362,12 +403,12 @@ async def create_customer(
                 district=payload.address.district,
                 province=payload.address.province,
                 postal_code=payload.address.postal_code,
-                country_code=payload.address.country_code,  # validated 2 chars
+                country_code=payload.address.country_code,
                 latitude=Decimal(str(payload.address.latitude)) if payload.address.latitude is not None else None,
                 longitude=Decimal(str(payload.address.longitude)) if payload.address.longitude is not None else None,
             )
             session.add(addr_obj)
-            await session.flush()  # get addr id
+            await session.flush()
 
         # normalize fields
         first_name = payload.first_name.strip()
@@ -407,14 +448,12 @@ async def create_customer(
 
     except IntegrityError as e:
         await session.rollback()
-        # จับกรณี policy_number ซ้ำให้อ่านง่าย
         msg = str(e.orig)
         if "policy_number" in msg or "uq_customer_policy_number" in msg:
             raise HTTPException(
                 status_code=409,
                 detail=f"policy_number '{payload.policy_number}' already exists"
             )
-        # อื่น ๆ ยิงกลับแบบรวม
         raise HTTPException(status_code=409, detail=f"Integrity error: {msg}")
 
     # reload with relationships
@@ -426,7 +465,6 @@ async def create_customer(
             .where(Customer.id == cust.id)
         )).scalars().first()
     )
-    # มาตรฐาน POST สร้าง resource → ใส่ Location header
     response.headers["Location"] = f"/customers/{cust.id}"
     return _to_customer_out(cust)
 
@@ -444,19 +482,16 @@ async def update_customer(
 ):
     cust = await _get_customer_or_404(session, customer_id)
 
-    # เตรียมตรวจวันที่ (ใช้ค่าปัจจุบันเมื่อไม่ได้ส่งมา)
     new_start = payload.start_date or cust.start_date
     new_end = payload.end_date or cust.end_date
     _validate_dates(new_start, new_end)
 
     try:
-        # Basic fields
         if payload.first_name is not None:
             cust.first_name = payload.first_name.strip()
         if payload.last_name is not None:
             cust.last_name = payload.last_name.strip()
 
-        # normalize policy_type if provided
         if payload.policy_type is not None:
             cust.policy_type = normalize_policy_type(payload.policy_type)
 
@@ -468,7 +503,6 @@ async def update_customer(
             if val is not None:
                 setattr(cust, fld, val)
 
-        # กัน policy_number ไปชนของผู้อื่น
         if payload.policy_number is not None and payload.policy_number != cust.policy_number:
             exists = await session.scalar(
                 select(Customer.id).where(Customer.policy_number == payload.policy_number)
@@ -487,7 +521,6 @@ async def update_customer(
         if payload.premium_amount is not None:
             cust.premium_amount = Decimal(str(payload.premium_amount))
 
-        # Address upsert/replace if provided (โค้ดกระชับ)
         if payload.address is not None:
             addr = await session.get(Address, cust.address_id) if cust.address_id else None
             if addr is None:
@@ -500,7 +533,6 @@ async def update_customer(
             addr.latitude  = Decimal(str(payload.address.latitude)) if payload.address.latitude is not None else None
             addr.longitude = Decimal(str(payload.address.longitude)) if payload.address.longitude is not None else None
 
-        # Phones: replace whole set if provided
         if payload.phones is not None:
             _validate_phones_payload(payload.phones)
             await session.execute(sqla_delete(Phone).where(Phone.customer_id == cust.id))
@@ -521,7 +553,6 @@ async def update_customer(
             raise HTTPException(status_code=409, detail="policy_number already exists")
         raise HTTPException(status_code=409, detail=f"Integrity error: {msg}")
 
-    # reload
     cust = (
         (await session.execute(
             select(Customer)
@@ -530,6 +561,14 @@ async def update_customer(
         )).scalars().first()
     )
     return _to_customer_out(cust)
+
+# ---- shared delete logic ----
+async def _perform_delete_customer(session: AsyncSession, customer_id: int) -> DeleteResultOut:
+    cust = await _get_customer_or_404(session, customer_id)
+    await session.execute(sqla_delete(Phone).where(Phone.customer_id == cust.id))
+    await session.delete(cust)
+    await session.commit()
+    return DeleteResultOut(deleted=True, id=customer_id, message="Customer deleted")
 
 @app.delete(
     "/customers/{customer_id}",
@@ -542,14 +581,23 @@ async def delete_customer(
     session: AsyncSession = Depends(get_session),
     _apikey: str = Depends(require_api_key),
 ):
-    cust = await _get_customer_or_404(session, customer_id)
+    await _perform_delete_customer(session, customer_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-    # Delete phones (ON DELETE CASCADE จะจัดการให้ แต่ทำ explicit ไว้ชัดเจน)
-    await session.execute(sqla_delete(Phone).where(Phone.customer_id == cust.id))
-
-    await session.delete(cust)
-    await session.commit()
-    return None
+@app.delete(
+    "/customers/{customer_id}/delete-json",
+    response_model=DeleteResultOut,
+    status_code=200,
+    tags=["Customers"],
+    summary="ลบลูกค้า (สำหรับ GraphQL) และคืนผลลัพธ์เป็น JSON"
+)
+async def delete_customer_json(
+    customer_id: int = Path(..., ge=1),
+    session: AsyncSession = Depends(get_session),
+    _apikey: str = Depends(require_api_key),
+):
+    result = await _perform_delete_customer(session, customer_id)
+    return result
 
 # ---------- Utils ----------
 async def _get_customer_or_404(session: AsyncSession, customer_id: int) -> Customer:
@@ -608,6 +656,7 @@ def _to_customer_out(c: Customer) -> CustomerOut:
         address=addr,
         phones=phones,
     )
+
 @app.patch(
     "/customers/{customer_id}",
     response_model=CustomerOut,
@@ -622,21 +671,16 @@ async def patch_customer(
 ):
     cust = await _get_customer_or_404(session, customer_id)
 
-    # ใช้ dict ของฟิลด์ที่ถูกส่งมาเท่านั้น
     updates = payload.model_dump(exclude_unset=True)
 
-    # ตรวจวัน: ใช้ค่าที่ส่งมา + ของเดิม เพื่อคง invariant
     new_start = updates.get("start_date", cust.start_date)
     new_end = updates.get("end_date", cust.end_date)
     _validate_dates(new_start, new_end)
 
     try:
-        # ---- ฟิลด์ธรรมดา ----
-        # policy_type: normalize
         if "policy_type" in updates and updates["policy_type"] is not None:
             cust.policy_type = normalize_policy_type(updates["policy_type"])
 
-        # policy_number: กันชนกับของคนอื่น
         if "policy_number" in updates and updates["policy_number"] is not None:
             new_pn = updates["policy_number"]
             if new_pn != cust.policy_number:
@@ -650,26 +694,22 @@ async def patch_customer(
                     )
                 cust.policy_number = new_pn
 
-        # แปลง premium_amount เป็น Decimal ถ้าส่งมา
         if "premium_amount" in updates and updates["premium_amount"] is not None:
             cust.premium_amount = Decimal(str(updates["premium_amount"]))
 
-        # อัปเดตวันที่ถ้าส่งมา
         if "start_date" in updates and updates["start_date"] is not None:
             cust.start_date = updates["start_date"]
         if "end_date" in updates and updates["end_date"] is not None:
             cust.end_date = updates["end_date"]
 
-        # ฟิลด์ข้อความอื่น ๆ
         for fld in ["first_name","last_name","national_id","email","insurer_name",
                     "product_name","coverage_summary","status","currency"]:
             if fld in updates and updates[fld] is not None:
                 val = updates[fld].strip() if isinstance(updates[fld], str) else updates[fld]
                 setattr(cust, fld, val)
 
-        # ---- Address (dict) ----
         if "address" in updates and updates["address"] is not None:
-            addr_data: dict = updates["address"]  # dict ที่อาจมีเฉพาะบางคีย์
+            addr_data: dict = updates["address"]
             addr = await session.get(Address, cust.address_id) if cust.address_id else None
             if addr is None:
                 addr = Address()
@@ -677,7 +717,6 @@ async def patch_customer(
                 await session.flush()
                 cust.address_id = addr.id
 
-            # เซ็ตเฉพาะคีย์ที่ถูกส่งมา
             for f in ("line1","line2","subdistrict","district","province","postal_code","country_code"):
                 if f in addr_data and addr_data[f] is not None:
                     setattr(addr, f, addr_data[f])
@@ -686,14 +725,11 @@ async def patch_customer(
             if "longitude" in addr_data and addr_data["longitude"] is not None:
                 addr.longitude = Decimal(str(addr_data["longitude"]))
 
-        # ---- Phones (list[dict]) ----
         if "phones" in updates and updates["phones"] is not None:
             phones_data: list = updates["phones"]
-            # แปลง dict -> Pydantic เพื่อใช้ validation เดิม
             phones_models = [PhoneIn(**ph) for ph in phones_data]
             _validate_phones_payload(phones_models)
 
-            # replace ทั้งชุด
             await session.execute(sqla_delete(Phone).where(Phone.customer_id == cust.id))
             for ph in phones_models:
                 session.add(Phone(
@@ -712,7 +748,6 @@ async def patch_customer(
             raise HTTPException(status_code=409, detail="policy_number already exists")
         raise HTTPException(status_code=409, detail=f"Integrity error: {msg}")
 
-    # reload ก่อนคืน
     cust = (
         (await session.execute(
             select(Customer)
